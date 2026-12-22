@@ -291,10 +291,42 @@ export {
 } from './ffmpegCoreLoader';
 
 export {
+  analyzeClipSilencesAndScenesWithFfmpeg,
   extractAudioFromTrimmedRange,
+  extractLowQualityVideoProxyForAi,
   renderProjectExport,
   renderTrimmedVideo,
 } from './renderVideo';
+
+export {
+  AI_DIRECTOR_MIN_SILENCE_REMOVE_SECONDS,
+  AI_DIRECTOR_SNAP_TOLERANCE_SECONDS,
+  buildAiDirectorApplyActions,
+  buildClipAnalysisCacheKey,
+  buildSilenceRemovalPlan,
+  buildTimelineSummaryForPrompt,
+  collectSnapBoundaries,
+  doesRequestNeedVisualUnderstanding,
+  MAX_AI_DIRECTOR_ACTIONS,
+  MAX_AI_DIRECTOR_PROXY_BYTES,
+  mapAnalysisToTimeline,
+  mergeTimeRanges,
+  parseFfmpegSceneDetectLogs,
+  parseFfmpegSilenceDetectLogs,
+  requestAiDirectorPlanWithGemini,
+  sanitizeAiDirectorTextOverlay,
+  snapCutPointToBoundary,
+  validateAiDirectorModelJson,
+  type AiDirectorAction,
+  type AiDirectorParseResult,
+  type AiDirectorPlanItem,
+  type AiDirectorPlanItemPayload,
+  type AiDirectorPresetId,
+  type AiDirectorProgressStep,
+  type AiDirectorTimeRange,
+  type ClipAnalysisResult,
+  type ValidatedAiDirectorPlan,
+} from './aiDirector';
 
 export {
   GEMINI_API_KEY_STORAGE_KEY,
@@ -322,12 +354,15 @@ export {
   buildEditPlanImportActions,
   buildExampleEditPlanJson,
   EDIT_PLAN_CAPTIONS_NOTICE,
+  EDIT_PLAN_END_TOLERANCE_SECONDS,
   EXAMPLE_EDIT_PLAN_JSON,
   hasTimelineContent,
   MAX_EDIT_PLAN_BYTES,
+  MAX_EDIT_PLAN_ERROR_LABEL_CHARS,
   MAX_EDIT_PLAN_ERRORS,
   MAX_EDIT_PLAN_TEXTS,
   prepareAndVerifyEditPlanImport,
+  truncateEditPlanLabel,
   validateAndParseEditPlan,
   type EditPlanClipInput,
   type EditPlanTextInput,

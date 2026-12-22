@@ -12,6 +12,7 @@ import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import {
   buildExampleEditPlanJson,
   MAX_EDIT_PLAN_BYTES,
+  truncateEditPlanLabel,
   validateAndParseEditPlan,
   type MediaAsset,
   type ValidatedEditPlan,
@@ -94,10 +95,11 @@ export function ImportEditPlanDialog({
     setPendingReplacePlan(null);
     setImportSuccess(null);
 
+    const safeFileLabel = truncateEditPlanLabel(file.name);
     if (file.size > MAX_EDIT_PLAN_BYTES) {
       setSelectedFileName(file.name);
       setValidationErrors([
-        `Edit plan file "${file.name}" is too large (${Math.ceil(file.size / 1024)} KB). Maximum size is 256 KB.`,
+        `Edit plan file "${safeFileLabel}" is too large (${Math.ceil(file.size / 1024)} KB). Maximum size is 256 KB.`,
       ]);
       return;
     }
@@ -107,7 +109,7 @@ export function ImportEditPlanDialog({
       setSelectedFileName(file.name);
       setPlanText(content);
     } catch {
-      setValidationErrors([`Could not read "${file.name}".`]);
+      setValidationErrors([`Could not read "${safeFileLabel}".`]);
     }
   };
 

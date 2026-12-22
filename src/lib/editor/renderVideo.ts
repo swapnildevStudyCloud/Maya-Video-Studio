@@ -1,4 +1,10 @@
 import { FFmpeg } from '@ffmpeg/ffmpeg';
+import {
+  parseFfmpegSceneDetectLogs,
+  parseFfmpegSilenceDetectLogs,
+  type AiDirectorTimeRange,
+} from './aiDirector';
+import { estimateInlinePayloadBytes } from './captions';
 import { buildExtractAudioArgs, buildToolsExportPlan } from './ffmpegArgs';
 import {
   createCoreLoadSessionState,
@@ -15,6 +21,7 @@ import {
   INTERNAL_INPUT_FILENAME,
   INTERNAL_OUTPUT_AUDIO_FILENAME,
   INTERNAL_OUTPUT_FILENAME,
+  MAX_GEMINI_INLINE_BYTES,
   type EditToolsConfig,
   type ExportMode,
   type ExtractedAudioResult,
@@ -251,6 +258,223 @@ export async function extractAudioFromTrimmedRange(params: {
           await ffmpeg.deleteFile(path);
         } catch {
           // Ignore cleanup errors
+        }
+      }
+    }
+  }
+}
+
+export async function analyzeClipSilencesAndScenesWithFfmpeg(params: {
+  file: File;
+  duration: number;
+  signal?: AbortSignal;
+  onProgress?: (progress: RenderProgress) => void;
+}): Promise<{ silences: AiDirectorTimeRange[]; scenes: number[] }> {
+  const { file, duration, signal, onProgress } = params;
+  let ffmpeg: FFmpeg | null = null;
+  let collectedLogs: string[] = [];
+
+  const handleAbort = () => {
+    resetFfmpegWorker();
+  };
+
+  if (signal) {
+    if (signal.aborted) {
+      throw new DOMException('Clip analysis cancelled.', 'AbortError');
+    }
+    signal.addEventListener('abort', handleAbort, { once: true });
+  }
+
+  const handleLog = ({ message }: { message: string }) => {
+    collectedLogs.push(message);
+  };
+
+  try {
+    ffmpeg = await getLoadedFfmpeg(onProgress, signal);
+    if (signal?.aborted) {
+      throw new DOMException('Clip analysis cancelled.', 'AbortError');
+    }
+
+    onProgress?.({ phase: 'preparing', progress: 0 });
+    const fileBytes = new Uint8Array(await file.arrayBuffer());
+    if (signal?.aborted) {
+      throw new DOMException('Clip analysis cancelled.', 'AbortError');
+    }
+
+    await ffmpeg.writeFile(INTERNAL_INPUT_FILENAME, fileBytes, { signal });
+    const hasAudio = await detectHasAudioStream(ffmpeg, INTERNAL_INPUT_FILENAME, signal);
+
+    let silences: AiDirectorTimeRange[] = [];
+    if (hasAudio) {
+      collectedLogs = [];
+      ffmpeg.on('log', handleLog);
+      onProgress?.({ phase: 'processing', progress: 0.25 });
+      await ffmpeg.exec(
+        ['-i', INTERNAL_INPUT_FILENAME, '-vn', '-af', 'silencedetect=noise=-32dB:d=0.4', '-f', 'null', '-'],
+        -1,
+        { signal }
+      );
+      ffmpeg.off('log', handleLog);
+      silences = parseFfmpegSilenceDetectLogs(collectedLogs, duration);
+    }
+
+    if (signal?.aborted) {
+      throw new DOMException('Clip analysis cancelled.', 'AbortError');
+    }
+
+    collectedLogs = [];
+    ffmpeg.on('log', handleLog);
+    onProgress?.({ phase: 'processing', progress: 0.65 });
+    await ffmpeg.exec(
+      [
+        '-i',
+        INTERNAL_INPUT_FILENAME,
+        '-an',
+        '-vf',
+        "scale=160:-2,fps=8,select='gt(scene,0.3)',showinfo",
+        '-f',
+        'null',
+        '-',
+      ],
+      -1,
+      { signal }
+    );
+    ffmpeg.off('log', handleLog);
+    const scenes = parseFfmpegSceneDetectLogs(collectedLogs, duration);
+
+    onProgress?.({ phase: 'finalizing', progress: 1 });
+    return { silences, scenes };
+  } catch (err) {
+    if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      resetFfmpegWorker();
+      throw new DOMException('Clip analysis cancelled.', 'AbortError');
+    }
+    const rawMsg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+    if (rawMsg.includes('memory') || rawMsg.includes('terminated') || rawMsg.includes('abort')) {
+      resetFfmpegWorker();
+    }
+    throw err instanceof Error ? err : new Error('Local audio/scene analysis failed.');
+  } finally {
+    if (signal) {
+      signal.removeEventListener('abort', handleAbort);
+    }
+    if (ffmpeg && ffmpeg.loaded) {
+      ffmpeg.off('log', handleLog);
+      try {
+        await ffmpeg.deleteFile(INTERNAL_INPUT_FILENAME);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  }
+}
+
+export async function extractLowQualityVideoProxyForAi(params: {
+  file: File;
+  start: number;
+  end: number;
+  duration: number;
+  signal?: AbortSignal;
+  onProgress?: (progress: RenderProgress) => void;
+}): Promise<{ bytes: Uint8Array; mimeType: 'video/mp4' }> {
+  const { file, start, end, duration, signal, onProgress } = params;
+  const safeStart = Math.max(0, Math.min(duration, start));
+  const safeEnd = Math.max(safeStart + 0.5, Math.min(duration, end));
+  const proxyOut = 'ai_proxy_360p.mp4';
+
+  let ffmpeg: FFmpeg | null = null;
+  const handleAbort = () => {
+    resetFfmpegWorker();
+  };
+
+  if (signal) {
+    if (signal.aborted) {
+      throw new DOMException('Proxy encoding cancelled.', 'AbortError');
+    }
+    signal.addEventListener('abort', handleAbort, { once: true });
+  }
+
+  try {
+    ffmpeg = await getLoadedFfmpeg(onProgress, signal);
+    if (signal?.aborted) {
+      throw new DOMException('Proxy encoding cancelled.', 'AbortError');
+    }
+
+    onProgress?.({ phase: 'preparing', progress: 0 });
+    const fileBytes = new Uint8Array(await file.arrayBuffer());
+    if (signal?.aborted) {
+      throw new DOMException('Proxy encoding cancelled.', 'AbortError');
+    }
+    await ffmpeg.writeFile(INTERNAL_INPUT_FILENAME, fileBytes, { signal });
+
+    const encodeAttempt = async (fps: number, crf: string): Promise<Uint8Array> => {
+      onProgress?.({ phase: 'processing', progress: 0.3 });
+      const exitCode = await ffmpeg!.exec(
+        [
+          '-ss',
+          safeStart.toFixed(3),
+          '-to',
+          safeEnd.toFixed(3),
+          '-i',
+          INTERNAL_INPUT_FILENAME,
+          '-an',
+          '-vf',
+          `scale=-2:360,fps=${fps}`,
+          '-c:v',
+          'libx264',
+          '-preset',
+          'ultrafast',
+          '-crf',
+          crf,
+          '-pix_fmt',
+          'yuv420p',
+          '-movflags',
+          '+faststart',
+          proxyOut,
+        ],
+        -1,
+        { signal }
+      );
+      if (exitCode !== 0) {
+        throw new Error('Could not build a 360p video proxy for visual planning.');
+      }
+      const out = await ffmpeg!.readFile(proxyOut, 'binary', { signal });
+      if (!(out instanceof Uint8Array) || out.byteLength === 0) {
+        throw new Error('360p video proxy produced an empty file.');
+      }
+      const copy = new Uint8Array(out.byteLength);
+      copy.set(out);
+      return copy;
+    };
+
+    let bytes = await encodeAttempt(4, '34');
+    if (estimateInlinePayloadBytes(bytes.byteLength) > MAX_GEMINI_INLINE_BYTES) {
+      bytes = await encodeAttempt(2, '38');
+    }
+    if (estimateInlinePayloadBytes(bytes.byteLength) > MAX_GEMINI_INLINE_BYTES) {
+      throw new Error(
+        'Even at 360p, this clip exceeds the 15 MB Gemini limit. Please trim to a shorter clip or plan without video.'
+      );
+    }
+
+    onProgress?.({ phase: 'finalizing', progress: 1 });
+    return { bytes, mimeType: 'video/mp4' };
+  } catch (err) {
+    if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      resetFfmpegWorker();
+      throw new DOMException('Proxy encoding cancelled.', 'AbortError');
+    }
+    throw err instanceof Error ? err : new Error('360p proxy creation failed.');
+  } finally {
+    if (signal) {
+      signal.removeEventListener('abort', handleAbort);
+    }
+    if (ffmpeg && ffmpeg.loaded) {
+      for (const path of [INTERNAL_INPUT_FILENAME, proxyOut]) {
+        try {
+          await ffmpeg.deleteFile(path);
+        } catch {
+          // Ignore cleanup
         }
       }
     }

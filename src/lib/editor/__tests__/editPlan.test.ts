@@ -289,7 +289,8 @@ describe('editPlan validation and import', () => {
     expect(res.ok).toBe(false);
     if (res.ok) return;
     expect(res.error).toContain('intro.mp4');
-    expect(res.error).toContain('12s');
+    expect(res.error).toContain('25.000s');
+    expect(res.error).toContain('12.000s');
     expect(res.error).toContain('clips[1].end must be greater than clips[1].start');
   });
 
@@ -341,7 +342,7 @@ describe('editPlan validation and import', () => {
     if (res.ok) return;
     expect(res.error).toContain(`at most ${MAX_TEXT_CLIP_LENGTH} characters`);
     expect(res.error).toContain('texts[1].text must be a non-empty string');
-    expect(res.error).toContain('texts[2].end (9s) exceeds total clip duration (5s)');
+    expect(res.error).toContain('texts[2].end (9.000s) exceeds total clip duration (5.000s)');
     // Privacy rule: error messages must never echo user overlay text
     expect(res.error).not.toContain('SECRET_SENSITIVE_OVERLAY');
     expect(res.error).not.toContain('ANOTHER_SECRET');
@@ -415,5 +416,126 @@ describe('editPlan validation and import', () => {
     const dynamicExample = buildExampleEditPlanJson(assets);
     const check = validateAndParseEditPlan(dynamicExample, assets);
     expect(check.ok).toBe(true);
+  });
+
+  it('accepts and clamps clip and text ends within 0.05s tolerance, and rejects >0.05s with 3 decimals', () => {
+    const realDuration = 5.1666;
+    const assets = new Map<string, MediaAsset>();
+    assets.set('v_tol', makeVideoAsset('v_tol', 'rounded.mp4', realDuration));
+
+    // 5.17 vs 5.1666 -> within 0.05s tolerance, accepted and clamped to 5.1666 for both clip and text
+    const accepted = validateAndParseEditPlan(
+      JSON.stringify({
+        version: 1,
+        clips: [{ file: 'rounded.mp4', start: 0, end: 5.17 }],
+        texts: [{ text: 'Ending title', start: 1, end: 5.18 }],
+      }),
+      assets
+    );
+    expect(accepted.ok).toBe(true);
+    if (!accepted.ok) return;
+    expect(accepted.plan.clips[0].end).toBeCloseTo(realDuration, 6);
+    expect(accepted.plan.totalDuration).toBeCloseTo(realDuration, 6);
+    expect(accepted.plan.texts[0].end).toBeCloseTo(realDuration, 6);
+
+    const { nextState } = prepareAndVerifyEditPlanImport({
+      editorState: createInitialEditorState(),
+      plan: accepted.plan,
+      assets,
+      replaceExisting: false,
+    });
+    const appliedVideo = nextState.history.present.tracks.find((t) => t.kind === 'video')
+      ?.clips[0] as VideoClip;
+    expect(appliedVideo.duration).toBeCloseTo(realDuration, 6);
+
+    // 5.3 vs 5.1666 -> exceeds 0.05s tolerance, rejected with 3-decimal durations
+    const rejectedClip = validateAndParseEditPlan(
+      JSON.stringify({
+        version: 1,
+        clips: [{ file: 'rounded.mp4', start: 0, end: 5.3 }],
+      }),
+      assets
+    );
+    expect(rejectedClip.ok).toBe(false);
+    if (!rejectedClip.ok) {
+      expect(rejectedClip.error).toContain('5.300s');
+      expect(rejectedClip.error).toContain('5.167s');
+    }
+
+    // Text exceeding total clip duration by > 0.05s is also rejected with 3-decimal durations
+    const rejectedText = validateAndParseEditPlan(
+      JSON.stringify({
+        version: 1,
+        clips: [{ file: 'rounded.mp4', start: 0, end: 5.17 }],
+        texts: [{ text: 'Too long', start: 0, end: 5.3 }],
+      }),
+      assets
+    );
+    expect(rejectedText.ok).toBe(false);
+    if (!rejectedText.ok) {
+      expect(rejectedText.error).toContain('5.300s');
+      expect(rejectedText.error).toContain('5.167s');
+    }
+  });
+
+  it('truncates user-supplied file names and field names in errors at 60 chars with "..."', () => {
+    const longFileName = `${'long_video_file_name_'.repeat(4)}end.mp4`;
+    const longTopField = `${'top_unknown_field_'.repeat(5)}end`;
+    const longClipField = `${'clip_unknown_field_'.repeat(5)}end`;
+    const longTextField = `${'text_unknown_field_'.repeat(5)}end`;
+
+    const assets = new Map<string, MediaAsset>();
+    assets.set('v_long', makeVideoAsset('v_long', longFileName, 10));
+
+    const res = validateAndParseEditPlan(
+      JSON.stringify({
+        version: 1,
+        [longTopField]: 1,
+        clips: [
+          { file: `missing_${longFileName}`, start: 0, end: 2, [longClipField]: true },
+          { file: longFileName, start: 0, end: 12 },
+        ],
+        texts: [{ text: 'Label', start: 0, end: 2, [longTextField]: 'x' }],
+      }),
+      assets
+    );
+
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+
+    const missingLong = `missing_${longFileName}`;
+    expect(res.error).toContain(`${longTopField.slice(0, 60)}...`);
+    expect(res.error).not.toContain(longTopField);
+
+    expect(res.error).toContain(`clips[0].${longClipField.slice(0, 60)}...`);
+    expect(res.error).not.toContain(longClipField);
+
+    expect(res.error).toContain(`texts[0].${longTextField.slice(0, 60)}...`);
+    expect(res.error).not.toContain(longTextField);
+
+    expect(res.error).toContain(`Upload ${missingLong.slice(0, 60)}... first`);
+    expect(res.error).not.toContain(missingLong);
+
+    expect(res.error).toContain(`"${longFileName.slice(0, 60)}..."`);
+    expect(res.error).not.toContain(longFileName);
+  });
+
+  it('shows exact-case upload hint when a missing file matches ignoring case', () => {
+    const assets = new Map<string, MediaAsset>();
+    assets.set('v_case', makeVideoAsset('v_case', 'IntroClip.MP4', 10));
+
+    const res = validateAndParseEditPlan(
+      JSON.stringify({
+        version: 1,
+        clips: [{ file: 'introclip.mp4', start: 0, end: 4 }],
+      }),
+      assets
+    );
+
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+    expect(res.error).toContain(
+      'Upload introclip.mp4 first (the editor has "IntroClip.MP4"; names must match exactly)'
+    );
   });
 });

@@ -16,6 +16,8 @@ import {
 export const MAX_EDIT_PLAN_BYTES = 256 * 1024; // 256 KB
 export const MAX_EDIT_PLAN_ERRORS = 20;
 export const MAX_EDIT_PLAN_TEXTS = 50;
+export const MAX_EDIT_PLAN_ERROR_LABEL_CHARS = 60;
+export const EDIT_PLAN_END_TOLERANCE_SECONDS = 0.05;
 export const EDIT_PLAN_CAPTIONS_NOTICE =
   'captions is not applied yet; use the AI tab to generate captions.';
 
@@ -84,12 +86,21 @@ function getUtf8ByteLength(str: string): number {
 }
 
 function formatDurationSeconds(seconds: number): string {
-  return Number.isInteger(seconds) ? `${seconds}` : seconds.toFixed(2).replace(/\.?0+$/, '');
+  return seconds.toFixed(3);
+}
+
+export function truncateEditPlanLabel(
+  value: string,
+  maxLength = MAX_EDIT_PLAN_ERROR_LABEL_CHARS
+): string {
+  if (value.length <= maxLength) return value;
+  return `${value.slice(0, maxLength)}...`;
 }
 
 /**
  * Parses and validates a Maya v1 JSON edit plan against uploaded video assets.
- * Collects up to 20 problems before failing, and never echoes text overlay contents.
+ * Collects up to 20 problems before failing, truncates user-supplied names/fields
+ * at 60 chars, and never echoes text overlay contents.
  */
 export function validateAndParseEditPlan(
   rawJson: string,
@@ -129,7 +140,7 @@ export function validateAndParseEditPlan(
 
   for (const key of Object.getOwnPropertyNames(parsed)) {
     if (!ALLOWED_TOP_LEVEL_KEYS.has(key)) {
-      pushError(`Unknown field "${key}" at top level.`);
+      pushError(`Unknown field "${truncateEditPlanLabel(key)}" at top level.`);
     }
   }
 
@@ -137,13 +148,19 @@ export function validateAndParseEditPlan(
     pushError('version must be 1.');
   }
 
-  // Index uploaded video assets by exact file name
+  // Index uploaded video assets by exact file name and case-folded file name
   const videosByName = new Map<string, Array<Extract<MediaAsset, { kind: 'video' }>>>();
+  const videosByLowerName = new Map<string, Array<Extract<MediaAsset, { kind: 'video' }>>>();
   for (const asset of assets.values()) {
     if (asset.kind !== 'video') continue;
-    const list = videosByName.get(asset.name) ?? [];
-    list.push(asset);
-    videosByName.set(asset.name, list);
+    const exactList = videosByName.get(asset.name) ?? [];
+    exactList.push(asset);
+    videosByName.set(asset.name, exactList);
+
+    const lowerKey = asset.name.toLowerCase();
+    const lowerList = videosByLowerName.get(lowerKey) ?? [];
+    lowerList.push(asset);
+    videosByLowerName.set(lowerKey, lowerList);
   }
 
   const validatedClips: ValidatedEditPlanClip[] = [];
@@ -169,7 +186,7 @@ export function validateAndParseEditPlan(
 
       for (const key of Object.getOwnPropertyNames(entry)) {
         if (!ALLOWED_CLIP_KEYS.has(key)) {
-          pushError(`Unknown field "${prefix}.${key}".`);
+          pushError(`Unknown field "${prefix}.${truncateEditPlanLabel(key)}".`);
         }
       }
 
@@ -178,14 +195,23 @@ export function validateAndParseEditPlan(
         pushError(`${prefix}.file must be a non-empty string.`);
       } else {
         const matches = videosByName.get(entry.file) ?? [];
+        const safeFileLabel = truncateEditPlanLabel(entry.file);
         if (matches.length === 0) {
           if (!missingFilesReported.has(entry.file)) {
             missingFilesReported.add(entry.file);
-            pushError(`Upload ${entry.file} first`);
+            const caseMatches = videosByLowerName.get(entry.file.toLowerCase()) ?? [];
+            if (caseMatches.length > 0) {
+              const exactLabel = truncateEditPlanLabel(caseMatches[0].name);
+              pushError(
+                `Upload ${safeFileLabel} first (the editor has "${exactLabel}"; names must match exactly)`
+              );
+            } else {
+              pushError(`Upload ${safeFileLabel} first`);
+            }
           }
         } else if (matches.length > 1) {
           pushError(
-            `${prefix}.file: "${entry.file}" is ambiguous (${matches.length} uploaded videos share that name).`
+            `${prefix}.file: "${safeFileLabel}" is ambiguous (${matches.length} uploaded videos share that name).`
           );
         } else {
           matchedVideo = matches[0];
@@ -211,20 +237,31 @@ export function validateAndParseEditPlan(
         if (end <= start) {
           pushError(`${prefix}.end must be greater than ${prefix}.start.`);
           allClipTimingValid = false;
+        } else if (matchedVideo) {
+          if (end > matchedVideo.duration + EDIT_PLAN_END_TOLERANCE_SECONDS + 1e-9) {
+            pushError(
+              `${prefix}.end (${formatDurationSeconds(end)}s) exceeds "${truncateEditPlanLabel(matchedVideo.name)}" duration (${formatDurationSeconds(matchedVideo.duration)}s).`
+            );
+            allClipTimingValid = false;
+          } else {
+            const clampedEnd = Math.min(end, matchedVideo.duration);
+            if (clampedEnd <= start) {
+              pushError(
+                `${prefix}.start (${formatDurationSeconds(start)}s) must be less than "${truncateEditPlanLabel(matchedVideo.name)}" duration (${formatDurationSeconds(matchedVideo.duration)}s).`
+              );
+              allClipTimingValid = false;
+            } else {
+              totalClipDuration += clampedEnd - start;
+              validatedClips.push({
+                file: matchedVideo.name,
+                assetId: matchedVideo.id,
+                start,
+                end: clampedEnd,
+              });
+            }
+          }
         } else {
           totalClipDuration += end - start;
-          if (matchedVideo && end > matchedVideo.duration + 1e-6) {
-            pushError(
-              `${prefix}.end (${formatDurationSeconds(end)}s) exceeds "${matchedVideo.name}" duration (${formatDurationSeconds(matchedVideo.duration)}s).`
-            );
-          } else if (matchedVideo) {
-            validatedClips.push({
-              file: matchedVideo.name,
-              assetId: matchedVideo.id,
-              start,
-              end,
-            });
-          }
         }
       }
     });
@@ -248,7 +285,7 @@ export function validateAndParseEditPlan(
 
         for (const key of Object.getOwnPropertyNames(entry)) {
           if (!ALLOWED_TEXT_KEYS.has(key)) {
-            pushError(`Unknown field "${prefix}.${key}".`);
+            pushError(`Unknown field "${prefix}.${truncateEditPlanLabel(key)}".`);
           }
         }
 
@@ -281,14 +318,25 @@ export function validateAndParseEditPlan(
           const end = entry.end as number;
           if (end <= start) {
             pushError(`${prefix}.end must be greater than ${prefix}.start.`);
-          } else if (
-            allClipTimingValid &&
-            totalClipDuration > 0 &&
-            end > totalClipDuration + 1e-6
-          ) {
-            pushError(
-              `${prefix}.end (${formatDurationSeconds(end)}s) exceeds total clip duration (${formatDurationSeconds(totalClipDuration)}s).`
-            );
+          } else if (allClipTimingValid && totalClipDuration > 0) {
+            if (end > totalClipDuration + EDIT_PLAN_END_TOLERANCE_SECONDS + 1e-9) {
+              pushError(
+                `${prefix}.end (${formatDurationSeconds(end)}s) exceeds total clip duration (${formatDurationSeconds(totalClipDuration)}s).`
+              );
+            } else {
+              const clampedEnd = Math.min(end, totalClipDuration);
+              if (clampedEnd <= start) {
+                pushError(
+                  `${prefix}.start (${formatDurationSeconds(start)}s) must be less than total clip duration (${formatDurationSeconds(totalClipDuration)}s).`
+                );
+              } else if (validText) {
+                validatedTexts.push({
+                  text: entry.text as string,
+                  start,
+                  end: clampedEnd,
+                });
+              }
+            }
           } else if (validText) {
             validatedTexts.push({
               text: entry.text as string,
@@ -367,7 +415,7 @@ export function buildEditPlanImportActions(params: {
   for (const entry of plan.clips) {
     const asset = assets.get(entry.assetId);
     if (!asset || asset.kind !== 'video') {
-      throw new Error(`Upload ${entry.file} first`);
+      throw new Error(`Upload ${truncateEditPlanLabel(entry.file)} first`);
     }
     const baseClip = createVideoClipFromMeta(
       {

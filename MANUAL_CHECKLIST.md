@@ -63,3 +63,12 @@ Use this checklist in desktop Chrome, Edge, and Firefox (>= 1024px viewport) to 
 - [ ] With existing clips on the timeline, import a valid plan, verify the **Replace / Cancel** prompt (Cancel keeps the timeline untouched; Replace clears old clips while keeping uploaded media), and confirm a single **Undo** (`Ctrl/Cmd+Z`) reverts the whole import.
 - [ ] Verify existing timeline editing, media uploads, AI captions, and **Settings** Gemini API key storage continue to work unchanged.
 
+## 10. AI Director (AI Tab)
+- [ ] **Remove silences without an API key**: Clear any saved Gemini key in **Settings**, upload a video with silent pauses, open the **AI** tab, and click **Remove silences**. Confirm progress steps (`Analyzing audio` -> `Building plan`) complete locally via `ffmpeg.wasm`, a checkbox item like `"Remove N silences (saves X s)"` appears, **Apply** trims all silences in one step without auto-exporting, and **Undo** (`Ctrl/Cmd+Z`) restores the original clip in a single step.
+- [ ] Save a valid Gemini API key in **Settings** and test **Filler & bad takes**, **Highlights (30 s)**, **Highlights (60 s)**, **Auto captions**, and a custom command bar request (e.g. `"remove silences and mistakes, keep the best 30 seconds, add a title"`).
+- [ ] Verify **progress steps** (`1. Analyzing audio`, `2. Asking Gemini`, `3. Building plan`) and **Cancel** abort cleanly, and cached local silence/scene results reuse instantly on a second run on the same clip.
+- [ ] Verify the **Review checklist**: uncheck one action, click **Apply**, confirm only ticked actions apply cleanly, and confirm one **Undo** / **Redo** toggles the whole applied plan.
+- [ ] Enter a visual request (e.g. `"keep close-up camera shots where I look at the product"`), confirm the **360p video proxy (< 15 MB)** confirmation banner with updated privacy wording appears BEFORE encoding/sending, test both **Plan without video** and **Include 360p proxy (< 15 MB)**, and confirm network calls never log your API key or transcripts.
+- [ ] Verify existing **Generate Captions** and **Download .srt** controls in the **AI** tab still work as before.
+
+

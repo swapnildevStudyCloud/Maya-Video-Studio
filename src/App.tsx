@@ -20,6 +20,10 @@ import { SettingsDialog } from './components/SettingsDialog';
 import { Timeline } from './components/Timeline';
 import { TopBar } from './components/TopBar';
 import {
+  analyzeClipSilencesAndScenesWithFfmpeg,
+  buildAiDirectorApplyActions,
+  buildClipAnalysisCacheKey,
+  buildSilenceRemovalPlan,
   canRedo,
   canUndo,
   captionsToSrt,
@@ -31,7 +35,9 @@ import {
   createVideoClipFromMeta,
   DEFAULT_IMAGE_CLIP_DURATION,
   DEFAULT_TEXT_CLIP_DURATION,
+  doesRequestNeedVisualUnderstanding,
   extractAudioFromTrimmedRange,
+  extractLowQualityVideoProxyForAi,
   findClipInProject,
   generateCaptionsWithGemini,
   getEffectiveTransitionDuration,
@@ -40,6 +46,7 @@ import {
   getVideoTrackInsertIndexAtTime,
   hasTimelineContent,
   isSingleSimpleVideoClipProject,
+  mapAnalysisToTimeline,
   nextProjectId,
   prepareAndVerifyEditPlanImport,
   probeAudioAssetMeta,
@@ -49,6 +56,7 @@ import {
   redactApiKey,
   removeStoredGeminiApiKey,
   renderProjectExport,
+  requestAiDirectorPlanWithGemini,
   setStoredGeminiApiKey,
   shouldInvalidateExportResult,
   validateAudioFile,
@@ -57,8 +65,12 @@ import {
   validateTotalVideoSize,
   validateVideoClipLimit,
   validateVideoFile,
+  type AiDirectorPresetId,
+  type AiDirectorProgressStep,
   type AudioClip,
   type CaptionLanguageCode,
+  type CaptionSegment,
+  type ClipAnalysisResult,
   type ClipPropsPatch,
   type ExportMode,
   type ExportSettings,
@@ -68,6 +80,7 @@ import {
   type RenderResult,
   type TextAnimationType,
   type TextClip,
+  type ValidatedAiDirectorPlan,
   type ValidatedEditPlan,
   type VideoClip,
   type VideoEffectType,
@@ -135,6 +148,19 @@ export default function App() {
   const [captionError, setCaptionError] = useState<string | null>(null);
   const captionAbortRef = useRef<AbortController | null>(null);
 
+  const [aiDirectorPrompt, setAiDirectorPrompt] = useState('');
+  const [isRunningAiDirector, setIsRunningAiDirector] = useState(false);
+  const [aiDirectorStep, setAiDirectorStep] = useState<AiDirectorProgressStep>('idle');
+  const [aiDirectorStatus, setAiDirectorStatus] = useState<string | null>(null);
+  const [aiDirectorError, setAiDirectorError] = useState<string | null>(null);
+  const [aiDirectorPlan, setAiDirectorPlan] = useState<ValidatedAiDirectorPlan | null>(null);
+  const [aiDirectorPendingVisualPrompt, setAiDirectorPendingVisualPrompt] = useState<string | null>(
+    null
+  );
+  const aiDirectorAbortRef = useRef<AbortController | null>(null);
+  const analysisCacheRef = useRef<Map<string, ClipAnalysisResult>>(new Map());
+  const transcriptCacheRef = useRef<Map<string, CaptionSegment[]>>(new Map());
+
   const [isExportOpen, setIsExportOpen] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [renderProgress, setRenderProgress] = useState<RenderProgress | null>(null);
@@ -147,7 +173,7 @@ export default function App() {
   exportResultUrlRef.current = exportResultUrl;
   const exportAbortRef = useRef<AbortController | null>(null);
 
-  const isBusy = isExporting || isGeneratingCaptions;
+  const isBusy = isExporting || isGeneratingCaptions || isRunningAiDirector;
 
   // Revoke all created object URLs on unmount
   useEffect(() => {
@@ -560,6 +586,16 @@ export default function App() {
       if (!target) return;
 
       URL.revokeObjectURL(target.objectUrl);
+      for (const key of Array.from(analysisCacheRef.current.keys())) {
+        if (key.startsWith(`${assetId}:`)) {
+          analysisCacheRef.current.delete(key);
+        }
+      }
+      for (const key of Array.from(transcriptCacheRef.current.keys())) {
+        if (key.startsWith(`${assetId}:`)) {
+          transcriptCacheRef.current.delete(key);
+        }
+      }
       setAssetsMap((prev) => {
         const next = new Map(prev);
         next.delete(assetId);
@@ -904,6 +940,476 @@ export default function App() {
     setCaptionStatus(null);
   }, []);
 
+  const ensureVideoClipsAnalyzed = useCallback(
+    async (
+      clips: VideoClip[],
+      assets: Map<string, MediaAsset>,
+      signal: AbortSignal,
+      onStatus: (text: string) => void
+    ) => {
+      const seenAssetIds = new Set<string>();
+      for (const clip of clips) {
+        if (seenAssetIds.has(clip.assetId)) continue;
+        seenAssetIds.add(clip.assetId);
+        const asset = assets.get(clip.assetId);
+        if (!asset || asset.kind !== 'video') continue;
+        const cacheKey = buildClipAnalysisCacheKey(asset);
+        if (analysisCacheRef.current.has(cacheKey)) continue;
+
+        onStatus(`Detecting silences and scene cuts in ${asset.name}...`);
+        const detected = await analyzeClipSilencesAndScenesWithFfmpeg({
+          file: asset.file,
+          duration: asset.duration,
+          signal,
+          onProgress: (p) => {
+            if (p.phase === 'loading' && p.statusText) {
+              onStatus(p.statusText);
+            }
+          },
+        });
+        analysisCacheRef.current.set(cacheKey, {
+          cacheKey,
+          assetId: asset.id,
+          duration: asset.duration,
+          silences: detected.silences,
+          scenes: detected.scenes,
+          analyzedAt: Date.now(),
+        });
+      }
+
+      return mapAnalysisToTimeline(clips, analysisCacheRef.current);
+    },
+    []
+  );
+
+  const ensureTimelineTranscript = useCallback(
+    async (
+      clips: VideoClip[],
+      assets: Map<string, MediaAsset>,
+      apiKey: string,
+      signal: AbortSignal,
+      onStatus: (text: string) => void
+    ): Promise<CaptionSegment[]> => {
+      const existingCaptions = projectToCaptions(projectRef.current);
+      if (existingCaptions.length > 0) {
+        return existingCaptions;
+      }
+
+      const timelineTranscript: CaptionSegment[] = [];
+      let segIdx = 0;
+
+      for (const clip of clips) {
+        const asset = assets.get(clip.assetId);
+        if (!asset || asset.kind !== 'video') continue;
+        const speed = clip.speed > 0 ? clip.speed : 1;
+        const srcStart = Math.max(0, clip.sourceOffset);
+        const srcEnd = Math.min(asset.duration, srcStart + clip.duration * speed);
+        if (srcEnd - srcStart < 0.3) continue;
+
+        const cacheKey = `${asset.id}:${srcStart.toFixed(2)}:${srcEnd.toFixed(2)}:${captionLanguage}`;
+        let segments = transcriptCacheRef.current.get(cacheKey);
+
+        if (!segments) {
+          onStatus(`Extracting audio for transcript (${clip.name})...`);
+          try {
+            const extracted = await extractAudioFromTrimmedRange({
+              file: asset.file,
+              start: srcStart,
+              end: srcEnd,
+              duration: asset.duration,
+              signal,
+              onProgress: (p) => {
+                if (p.phase === 'loading' && p.statusText) {
+                  onStatus(p.statusText);
+                }
+              },
+            });
+            onStatus(`Transcribing speech (${clip.name})...`);
+            segments = await generateCaptionsWithGemini({
+              apiKey,
+              audioBytes: extracted.bytes,
+              mimeType: extracted.mimeType,
+              clipDuration: extracted.duration,
+              language: captionLanguage,
+              signal,
+            });
+            transcriptCacheRef.current.set(cacheKey, segments);
+          } catch (err) {
+            if (err instanceof DOMException && err.name === 'AbortError') {
+              throw err;
+            }
+            const msg = err instanceof Error ? err.message.toLowerCase() : '';
+            if (msg.includes('does not appear to contain an audio track') || msg.includes('readable audio track')) {
+              segments = [];
+              transcriptCacheRef.current.set(cacheKey, segments);
+            } else {
+              throw err;
+            }
+          }
+        }
+
+        for (const s of segments) {
+          const tlStart = clip.start + s.start / speed;
+          const tlEnd = clip.start + s.end / speed;
+          if (tlEnd > tlStart) {
+            timelineTranscript.push({
+              id: `tr_${segIdx++}`,
+              start: Number(tlStart.toFixed(3)),
+              end: Number(tlEnd.toFixed(3)),
+              text: s.text,
+            });
+          }
+        }
+      }
+
+      return timelineTranscript;
+    },
+    [captionLanguage]
+  );
+
+  const executeGeminiDirectorRequest = useCallback(
+    async (requestText: string, includeProxy: boolean) => {
+      const latestClips = (
+        projectRef.current.tracks
+          .find((t) => t.kind === 'video')
+          ?.clips.filter((c): c is VideoClip => c.type === 'video') ?? []
+      );
+      if (latestClips.length === 0 || isBusy) return;
+
+      const apiKey = getStoredGeminiApiKey();
+      if (!apiKey) {
+        setAiDirectorError('Please add your Gemini API key in Settings before running AI Director.');
+        setIsSettingsOpen(true);
+        return;
+      }
+
+      const controller = new AbortController();
+      aiDirectorAbortRef.current = controller;
+      setIsRunningAiDirector(true);
+      setAiDirectorError(null);
+      setAiDirectorPlan(null);
+      setAiDirectorPendingVisualPrompt(null);
+      setAiDirectorStep('analyzing');
+      setAiDirectorStatus('Analyzing audio and scene changes...');
+
+      try {
+        const analysis = await ensureVideoClipsAnalyzed(
+          latestClips,
+          assetsRef.current,
+          controller.signal,
+          (msg) => {
+            if (aiDirectorAbortRef.current === controller) setAiDirectorStatus(msg);
+          }
+        );
+
+        const transcript = await ensureTimelineTranscript(
+          latestClips,
+          assetsRef.current,
+          apiKey,
+          controller.signal,
+          (msg) => {
+            if (aiDirectorAbortRef.current === controller) setAiDirectorStatus(msg);
+          }
+        );
+
+        let proxyBytes: Uint8Array | null = null;
+        if (includeProxy) {
+          const firstClip = latestClips[0];
+          const firstAsset = firstClip ? assetsRef.current.get(firstClip.assetId) : undefined;
+          if (firstAsset && firstAsset.kind === 'video') {
+            setAiDirectorStatus('Creating low-quality 360p proxy (< 15 MB)...');
+            const proxy = await extractLowQualityVideoProxyForAi({
+              file: firstAsset.file,
+              start: firstClip.sourceOffset,
+              end: Math.min(
+                firstAsset.duration,
+                firstClip.sourceOffset + firstClip.duration * firstClip.speed
+              ),
+              duration: firstAsset.duration,
+              signal: controller.signal,
+            });
+            proxyBytes = proxy.bytes;
+          }
+        }
+
+        if (aiDirectorAbortRef.current !== controller || controller.signal.aborted) return;
+
+        setAiDirectorStep('asking');
+        setAiDirectorStatus('Asking Gemini to plan edits...');
+
+        const plan = await requestAiDirectorPlanWithGemini({
+          apiKey,
+          project: projectRef.current,
+          videoClips: latestClips,
+          transcript,
+          silences: analysis.silences,
+          scenes: analysis.scenes,
+          userRequest: requestText,
+          proxyVideoBytes: proxyBytes,
+          signal: controller.signal,
+        });
+
+        if (aiDirectorAbortRef.current !== controller || controller.signal.aborted) return;
+
+        setAiDirectorStep('building');
+        setAiDirectorStatus('Building checklist...');
+        setAiDirectorPlan(plan);
+        setAiDirectorStatus(null);
+      } catch (err) {
+        if (
+          aiDirectorAbortRef.current === controller &&
+          !(err instanceof DOMException && err.name === 'AbortError')
+        ) {
+          const rawMsg = err instanceof Error ? err.message : 'AI Director planning failed.';
+          setAiDirectorError(redactApiKey(rawMsg, apiKey));
+        }
+      } finally {
+        if (aiDirectorAbortRef.current === controller) {
+          aiDirectorAbortRef.current = null;
+          setIsRunningAiDirector(false);
+          setAiDirectorStep('idle');
+        }
+      }
+    },
+    [ensureTimelineTranscript, ensureVideoClipsAnalyzed, isBusy]
+  );
+
+  const handleRunAiDirectorPrompt = useCallback(() => {
+    const trimmed = aiDirectorPrompt.trim();
+    if (!trimmed || isBusy || videoClips.length === 0) return;
+    setAiDirectorError(null);
+    setAiDirectorPlan(null);
+
+    if (doesRequestNeedVisualUnderstanding(trimmed)) {
+      const apiKey = getStoredGeminiApiKey();
+      if (!apiKey) {
+        setAiDirectorError('Please add your Gemini API key in Settings before running AI Director.');
+        setIsSettingsOpen(true);
+        return;
+      }
+      setAiDirectorPendingVisualPrompt(trimmed);
+      return;
+    }
+
+    void executeGeminiDirectorRequest(trimmed, false);
+  }, [aiDirectorPrompt, executeGeminiDirectorRequest, isBusy, videoClips.length]);
+
+  const handleRunAiDirectorPreset = useCallback(
+    async (preset: AiDirectorPresetId) => {
+      if (isBusy || videoClips.length === 0) return;
+      setAiDirectorError(null);
+      setAiDirectorPlan(null);
+      setAiDirectorPendingVisualPrompt(null);
+
+      // "Remove silences" runs 100% locally via ffmpeg silencedetect with NO Gemini or API key needed
+      if (preset === 'remove-silences') {
+        const controller = new AbortController();
+        aiDirectorAbortRef.current = controller;
+        setIsRunningAiDirector(true);
+        setAiDirectorStep('analyzing');
+        setAiDirectorStatus('Analyzing audio locally for silences...');
+        try {
+          const analysis = await ensureVideoClipsAnalyzed(
+            videoClips,
+            assetsRef.current,
+            controller.signal,
+            (msg) => {
+              if (aiDirectorAbortRef.current === controller) setAiDirectorStatus(msg);
+            }
+          );
+          if (aiDirectorAbortRef.current !== controller || controller.signal.aborted) return;
+          setAiDirectorStep('building');
+          setAiDirectorStatus('Building silence removal plan...');
+          const plan = buildSilenceRemovalPlan(videoClips, analysis.silences);
+          setAiDirectorPlan(plan);
+          setAiDirectorStatus(null);
+        } catch (err) {
+          if (
+            aiDirectorAbortRef.current === controller &&
+            !(err instanceof DOMException && err.name === 'AbortError')
+          ) {
+            setAiDirectorError(err instanceof Error ? err.message : 'Silence analysis failed.');
+          }
+        } finally {
+          if (aiDirectorAbortRef.current === controller) {
+            aiDirectorAbortRef.current = null;
+            setIsRunningAiDirector(false);
+            setAiDirectorStep('idle');
+          }
+        }
+        return;
+      }
+
+      if (preset === 'auto-captions') {
+        const apiKey = getStoredGeminiApiKey();
+        if (!apiKey) {
+          setAiDirectorError('Please add your Gemini API key in Settings before generating captions.');
+          setIsSettingsOpen(true);
+          return;
+        }
+        const captionClip = videoClips[0];
+        const targetAsset = captionClip
+          ? assetsRef.current.get(captionClip.assetId) ?? firstVideoAsset
+          : firstVideoAsset;
+        if (!targetAsset || targetAsset.kind !== 'video') return;
+
+        const controller = new AbortController();
+        aiDirectorAbortRef.current = controller;
+        setIsRunningAiDirector(true);
+        setAiDirectorStep('analyzing');
+        setAiDirectorStatus('Extracting audio for captions...');
+
+        try {
+          const extractStart = captionClip ? captionClip.sourceOffset : 0;
+          const extractEnd = captionClip
+            ? Math.min(
+                captionClip.sourceDuration,
+                captionClip.sourceOffset + captionClip.duration * captionClip.speed
+              )
+            : targetAsset.duration;
+          const timelineOffset = captionClip ? captionClip.start : 0;
+
+          const extracted = await extractAudioFromTrimmedRange({
+            file: targetAsset.file,
+            start: extractStart,
+            end: Math.max(extractStart + 0.5, extractEnd),
+            duration: targetAsset.duration,
+            signal: controller.signal,
+            onProgress: (p) => {
+              if (aiDirectorAbortRef.current === controller && p.phase === 'loading' && p.statusText) {
+                setAiDirectorStatus(p.statusText);
+              }
+            },
+          });
+
+          if (aiDirectorAbortRef.current !== controller || controller.signal.aborted) return;
+          setAiDirectorStep('asking');
+          setAiDirectorStatus('Asking Gemini for timestamped captions...');
+
+          const generated = await generateCaptionsWithGemini({
+            apiKey,
+            audioBytes: extracted.bytes,
+            mimeType: extracted.mimeType,
+            clipDuration: extracted.duration,
+            language: captionLanguage,
+            signal: controller.signal,
+          });
+
+          if (aiDirectorAbortRef.current !== controller || controller.signal.aborted) return;
+          setAiDirectorStep('building');
+          setAiDirectorStatus('Building captions plan...');
+          setAiDirectorPlan({
+            summary:
+              generated.length > 0
+                ? `Generated ${generated.length} timestamped captions.`
+                : 'No spoken words were detected in this audio range.',
+            source: 'gemini',
+            items:
+              generated.length > 0
+                ? [
+                    {
+                      id: 'ai_auto_captions',
+                      label: `Add ${generated.length} auto captions`,
+                      checked: true,
+                      payload: {
+                        type: 'set_captions',
+                        captions: generated,
+                        timelineOffset,
+                      },
+                    },
+                  ]
+                : [],
+          });
+          setAiDirectorStatus(null);
+        } catch (err) {
+          if (
+            aiDirectorAbortRef.current === controller &&
+            !(err instanceof DOMException && err.name === 'AbortError')
+          ) {
+            const rawMsg = err instanceof Error ? err.message : 'Auto captions failed.';
+            setAiDirectorError(redactApiKey(rawMsg, apiKey));
+          }
+        } finally {
+          if (aiDirectorAbortRef.current === controller) {
+            aiDirectorAbortRef.current = null;
+            setIsRunningAiDirector(false);
+            setAiDirectorStep('idle');
+          }
+        }
+        return;
+      }
+
+      const presetPromptMap: Record<
+        Exclude<AiDirectorPresetId, 'remove-silences' | 'auto-captions'>,
+        string
+      > = {
+        'remove-filler':
+          'Remove filler words (um, uh, like), repeated phrases, long pauses, and bad takes/mistakes using cut_range.',
+        'highlights-30':
+          'Select the best and most engaging moments totaling about 30 seconds using keep_range actions, and add a short title if helpful.',
+        'highlights-60':
+          'Select the best and most engaging moments totaling about 60 seconds using keep_range actions, and add a short title if helpful.',
+      };
+
+      const promptText = presetPromptMap[preset];
+      setAiDirectorPrompt(promptText);
+      await executeGeminiDirectorRequest(promptText, false);
+    },
+    [
+      captionLanguage,
+      ensureVideoClipsAnalyzed,
+      executeGeminiDirectorRequest,
+      firstVideoAsset,
+      isBusy,
+      videoClips,
+    ]
+  );
+
+  const handleConfirmAiVisualProxy = useCallback(
+    (includeProxy: boolean) => {
+      const pending = aiDirectorPendingVisualPrompt;
+      if (!pending) return;
+      setAiDirectorPendingVisualPrompt(null);
+      void executeGeminiDirectorRequest(pending, includeProxy);
+    },
+    [aiDirectorPendingVisualPrompt, executeGeminiDirectorRequest]
+  );
+
+  const handleCancelAiDirector = useCallback(() => {
+    const controller = aiDirectorAbortRef.current;
+    aiDirectorAbortRef.current = null;
+    controller?.abort();
+    setIsRunningAiDirector(false);
+    setAiDirectorStep('idle');
+    setAiDirectorStatus(null);
+  }, []);
+
+  const handleToggleAiPlanItem = useCallback((itemId: string) => {
+    setAiDirectorPlan((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        items: prev.items.map((item) =>
+          item.id === itemId ? { ...item, checked: !item.checked } : item
+        ),
+      };
+    });
+  }, []);
+
+  const handleApplyAiDirectorPlan = useCallback(() => {
+    if (!aiDirectorPlan) return;
+    const actions = buildAiDirectorApplyActions(editorState, aiDirectorPlan.items);
+    if (actions.length === 0) return;
+
+    for (const action of actions) {
+      dispatch(action);
+    }
+    setSelectedTransitionClipId(null);
+    setIsPlaying(false);
+    setAiDirectorPlan(null);
+    setAiDirectorStatus('Applied AI Director plan (Ctrl/Cmd+Z to undo).');
+  }, [aiDirectorPlan, editorState]);
+
   const handleDownloadSrt = useCallback(() => {
     if (captionSegments.length === 0) return;
     const srt = captionsToSrt(captionSegments);
@@ -1169,6 +1675,28 @@ export default function App() {
             onCancelCaptions={handleCancelCaptions}
             onDownloadSrt={handleDownloadSrt}
             onOpenSettings={() => setIsSettingsOpen(true)}
+            aiDirectorPrompt={aiDirectorPrompt}
+            onAiDirectorPromptChange={(val) => {
+              setAiDirectorPrompt(val);
+              setAiDirectorError(null);
+            }}
+            isRunningAiDirector={isRunningAiDirector}
+            aiDirectorStep={aiDirectorStep}
+            aiDirectorStatus={aiDirectorStatus}
+            aiDirectorError={aiDirectorError}
+            aiDirectorPlan={aiDirectorPlan}
+            aiDirectorPendingVisualPrompt={aiDirectorPendingVisualPrompt}
+            onRunAiDirectorPrompt={handleRunAiDirectorPrompt}
+            onRunAiDirectorPreset={(preset) => void handleRunAiDirectorPreset(preset)}
+            onConfirmAiVisualProxy={handleConfirmAiVisualProxy}
+            onCancelAiVisualProxy={() => setAiDirectorPendingVisualPrompt(null)}
+            onCancelAiDirector={handleCancelAiDirector}
+            onToggleAiPlanItem={handleToggleAiPlanItem}
+            onApplyAiDirectorPlan={handleApplyAiDirectorPlan}
+            onDiscardAiDirectorPlan={() => {
+              setAiDirectorPlan(null);
+              setAiDirectorStatus(null);
+            }}
             isBusy={isBusy}
           />
 

@@ -1,6 +1,7 @@
 import {
   AlertCircle,
   Captions,
+  Check,
   Download,
   Film,
   FolderOpen,
@@ -12,6 +13,7 @@ import {
   Trash2,
   Type,
   Upload,
+  Wand2,
   X,
 } from 'lucide-react';
 import { useRef, useState, type ChangeEvent, type DragEvent } from 'react';
@@ -23,11 +25,14 @@ import {
   MAX_VIDEO_TRACK_CLIPS,
   redactApiKey,
   VIDEO_EFFECT_CATALOG,
+  type AiDirectorPresetId,
+  type AiDirectorProgressStep,
   type CaptionLanguageCode,
   type MediaAsset,
   type TextClipAlign,
   type TextOverlayColor,
   type TextOverlaySize,
+  type ValidatedAiDirectorPlan,
   type VideoEffectType,
 } from '../lib/editor';
 
@@ -121,6 +126,22 @@ interface LeftMediaPanelProps {
   onCancelCaptions: () => void;
   onDownloadSrt: () => void;
   onOpenSettings: () => void;
+  aiDirectorPrompt: string;
+  onAiDirectorPromptChange: (value: string) => void;
+  isRunningAiDirector: boolean;
+  aiDirectorStep: AiDirectorProgressStep;
+  aiDirectorStatus: string | null;
+  aiDirectorError: string | null;
+  aiDirectorPlan: ValidatedAiDirectorPlan | null;
+  aiDirectorPendingVisualPrompt: string | null;
+  onRunAiDirectorPrompt: () => void;
+  onRunAiDirectorPreset: (preset: AiDirectorPresetId) => void;
+  onConfirmAiVisualProxy: (includeProxy: boolean) => void;
+  onCancelAiVisualProxy: () => void;
+  onCancelAiDirector: () => void;
+  onToggleAiPlanItem: (itemId: string) => void;
+  onApplyAiDirectorPlan: () => void;
+  onDiscardAiDirectorPlan: () => void;
   isBusy: boolean;
 }
 
@@ -153,6 +174,22 @@ export function LeftMediaPanel({
   onCancelCaptions,
   onDownloadSrt,
   onOpenSettings,
+  aiDirectorPrompt,
+  onAiDirectorPromptChange,
+  isRunningAiDirector,
+  aiDirectorStep,
+  aiDirectorStatus,
+  aiDirectorError,
+  aiDirectorPlan,
+  aiDirectorPendingVisualPrompt,
+  onRunAiDirectorPrompt,
+  onRunAiDirectorPreset,
+  onConfirmAiVisualProxy,
+  onCancelAiVisualProxy,
+  onCancelAiDirector,
+  onToggleAiPlanItem,
+  onApplyAiDirectorPlan,
+  onDiscardAiDirectorPlan,
   isBusy,
 }: LeftMediaPanelProps) {
   const videoInputRef = useRef<HTMLInputElement | null>(null);
@@ -570,6 +607,246 @@ export function LeftMediaPanel({
               </button>
             </div>
 
+            {/* AI Director section */}
+            <div className="flex flex-col gap-2.5 rounded-lg border border-[#232A38] bg-[#0B0D11] p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-100">
+                  <Wand2 className="h-3.5 w-3.5 text-blue-400" aria-hidden="true" />
+                  <span>AI Director</span>
+                </div>
+                <span className="text-[10px] text-slate-500">1-step Undo</span>
+              </div>
+
+              <textarea
+                rows={3}
+                disabled={isBusy}
+                value={aiDirectorPrompt}
+                onChange={(e) => onAiDirectorPromptChange(e.target.value)}
+                placeholder="Describe the edit, e.g. 'remove silences and mistakes, keep the best 30 seconds, add a title'"
+                className="w-full resize-none rounded-lg border border-[#232A38] bg-[#131720] p-2 text-xs leading-relaxed text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none disabled:opacity-50"
+              />
+
+              <button
+                type="button"
+                disabled={!hasVideo || isBusy || aiDirectorPrompt.trim().length === 0}
+                onClick={onRunAiDirectorPrompt}
+                className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-3 text-xs font-semibold text-white transition-colors hover:bg-blue-500 disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500"
+              >
+                <Wand2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Plan Edit</span>
+              </button>
+
+              <div className="flex flex-col gap-1.5">
+                <span className="text-[10px] font-medium uppercase tracking-wider text-slate-500">
+                  Presets
+                </span>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={!hasVideo || isBusy}
+                    onClick={() => onRunAiDirectorPreset('remove-silences')}
+                    title="Runs locally with ffmpeg.wasm (no Gemini or API key needed)"
+                    className="col-span-2 flex h-7 items-center justify-between rounded border border-[#2C3547] bg-[#131720] px-2 text-[11px] font-medium text-slate-200 transition-colors hover:border-blue-500 disabled:opacity-45"
+                  >
+                    <span>Remove silences</span>
+                    <span className="text-[10px] text-emerald-400">Local</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!hasVideo || isBusy}
+                    onClick={() => onRunAiDirectorPreset('remove-filler')}
+                    className="h-7 truncate rounded border border-[#232A38] bg-[#131720] px-2 text-[11px] font-medium text-slate-200 transition-colors hover:border-blue-500 disabled:opacity-45"
+                    title="Remove filler words and bad takes"
+                  >
+                    Filler &amp; bad takes
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!hasVideo || isBusy}
+                    onClick={() => onRunAiDirectorPreset('auto-captions')}
+                    className="h-7 truncate rounded border border-[#232A38] bg-[#131720] px-2 text-[11px] font-medium text-slate-200 transition-colors hover:border-blue-500 disabled:opacity-45"
+                  >
+                    Auto captions
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!hasVideo || isBusy}
+                    onClick={() => onRunAiDirectorPreset('highlights-30')}
+                    className="h-7 rounded border border-[#232A38] bg-[#131720] px-2 text-[11px] font-medium text-slate-200 transition-colors hover:border-blue-500 disabled:opacity-45"
+                  >
+                    Highlights (30 s)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!hasVideo || isBusy}
+                    onClick={() => onRunAiDirectorPreset('highlights-60')}
+                    className="h-7 rounded border border-[#232A38] bg-[#131720] px-2 text-[11px] font-medium text-slate-200 transition-colors hover:border-blue-500 disabled:opacity-45"
+                  >
+                    Highlights (60 s)
+                  </button>
+                </div>
+              </div>
+
+              {/* Progress steps */}
+              {isRunningAiDirector && (
+                <div className="flex flex-col gap-2 rounded-lg border border-[#232A38] bg-[#131720] p-2">
+                  <div className="flex flex-col gap-1 text-[11px]">
+                    {(
+                      [
+                        { id: 'analyzing', label: '1. Analyzing audio' },
+                        { id: 'asking', label: '2. Asking Gemini' },
+                        { id: 'building', label: '3. Building plan' },
+                      ] as const
+                    ).map((step, idx) => {
+                      const order = { idle: -1, analyzing: 0, asking: 1, building: 2 };
+                      const currentIdx = order[aiDirectorStep];
+                      const isDone = currentIdx > idx;
+                      const isActive = currentIdx === idx;
+                      return (
+                        <div
+                          key={step.id}
+                          className={`flex items-center gap-1.5 ${
+                            isActive
+                              ? 'font-semibold text-blue-300'
+                              : isDone
+                                ? 'text-emerald-400'
+                                : 'text-slate-500'
+                          }`}
+                        >
+                          {isDone ? (
+                            <Check className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          ) : (
+                            <span
+                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                isActive ? 'bg-blue-400' : 'bg-slate-600'
+                              }`}
+                            />
+                          )}
+                          <span>{step.label}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  {aiDirectorStatus && (
+                    <p className="text-[11px] text-slate-400">{aiDirectorStatus}</p>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onCancelAiDirector}
+                    className="h-7 w-full rounded border border-[#323C50] bg-[#191F2C] text-[11px] font-medium text-slate-200 hover:border-red-500/50 hover:text-red-200"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+
+              {/* Visual understanding proxy confirmation */}
+              {aiDirectorPendingVisualPrompt && !isRunningAiDirector && (
+                <div className="flex flex-col gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 p-2.5 text-[11px] text-amber-100">
+                  <p className="font-semibold text-amber-200">
+                    Send low-quality 360p video proxy?
+                  </p>
+                  <p className="leading-relaxed text-amber-100/90">
+                    Your request asks about visual details. Normally AI Director never sends video—only transcripts and silence/scene timestamps. Confirming encodes a 360p proxy (under 15 MB) locally and sends it to Google&apos;s Gemini API using your own key.
+                  </p>
+                  <div className="flex flex-col gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onConfirmAiVisualProxy(true)}
+                      className="h-7 w-full rounded bg-amber-600 px-2 text-[11px] font-semibold text-white hover:bg-amber-500"
+                    >
+                      Include 360p proxy (&lt; 15 MB)
+                    </button>
+                    <div className="flex gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => onConfirmAiVisualProxy(false)}
+                        className="h-7 flex-1 rounded border border-[#2C3547] bg-[#131720] px-2 text-[11px] font-medium text-slate-200 hover:border-slate-500"
+                      >
+                        Plan without video
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onCancelAiVisualProxy}
+                        className="h-7 rounded border border-[#2C3547] bg-[#131720] px-2.5 text-[11px] font-medium text-slate-400 hover:text-slate-200"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Error alert */}
+              {aiDirectorError && (
+                <div
+                  role="alert"
+                  className="flex min-w-0 items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 p-2 text-[11px] text-red-200"
+                >
+                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-400" aria-hidden="true" />
+                  <span className="min-w-0 flex-1 whitespace-pre-wrap break-words [overflow-wrap:anywhere] leading-relaxed">
+                    {redactApiKey(aiDirectorError)}
+                  </span>
+                </div>
+              )}
+
+              {/* Review checklist + Apply */}
+              {aiDirectorPlan && !isRunningAiDirector && (
+                <div className="flex flex-col gap-2 rounded-lg border border-blue-500/30 bg-[#131720] p-2.5">
+                  <p className="text-[11px] font-medium leading-relaxed text-slate-200">
+                    {aiDirectorPlan.summary}
+                  </p>
+                  {aiDirectorPlan.items.length === 0 ? (
+                    <p className="text-[11px] text-slate-400">
+                      No changes needed for this request.
+                    </p>
+                  ) : (
+                    <div className="flex max-h-44 flex-col gap-1.5 overflow-y-auto pr-0.5">
+                      {aiDirectorPlan.items.map((item) => (
+                        <label
+                          key={item.id}
+                          className="flex cursor-pointer items-start gap-2 rounded border border-[#232A38] bg-[#0B0D11] px-2 py-1.5 text-[11px] text-slate-200 hover:border-[#3A455C]"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={item.checked}
+                            onChange={() => onToggleAiPlanItem(item.id)}
+                            className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded border-[#3A455C] bg-[#131720] text-blue-500"
+                          />
+                          <span className="leading-snug">{item.label}</span>
+                        </label>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="flex items-center gap-1.5 pt-0.5">
+                    <button
+                      type="button"
+                      disabled={aiDirectorPlan.items.every((it) => !it.checked)}
+                      onClick={onApplyAiDirectorPlan}
+                      className="h-8 flex-1 rounded-lg bg-emerald-600 px-3 text-xs font-semibold text-white transition-colors hover:bg-emerald-500 disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500"
+                    >
+                      Apply
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onDiscardAiDirectorPlan}
+                      className="h-8 rounded-lg border border-[#2C3547] bg-[#191F2C] px-2.5 text-xs font-medium text-slate-300 hover:border-slate-500"
+                    >
+                      Discard
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {aiDirectorStatus && !isRunningAiDirector && !aiDirectorPlan && !aiDirectorError && (
+                <p className="text-[11px] text-emerald-300">{aiDirectorStatus}</p>
+              )}
+            </div>
+
+            <div className="border-t border-[#232A38] pt-1" />
+
+            {/* Existing AI Captions controls */}
             <div>
               <label
                 htmlFor="ai-caption-language"
@@ -652,7 +929,9 @@ export function LeftMediaPanel({
             )}
 
             <p className="text-[11px] leading-relaxed text-slate-500">
-              Your video stays on your device. Only the extracted audio is sent to Google&apos;s Gemini API using your own key, creating editable clips on the Captions track.
+              {aiDirectorPendingVisualPrompt
+                ? 'Normally your video stays on your device. If you confirm a 360p proxy above, only that low-quality proxy (under 15 MB) and audio/timestamps are sent to Google\u2019s Gemini API using your own key.'
+                : 'Your video stays on your device. Only extracted audio and silence/scene timestamps are sent to Google\u2019s Gemini API using your own key. Remove silences runs 100% locally.'}
             </p>
           </>
         )}
